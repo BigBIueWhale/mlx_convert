@@ -79,24 +79,15 @@ def decode(tokens: list[int], vocabulary: list[str]):
 
 The 1024-token vocabulary must be in `config["joint"]["vocabulary"]`.
 
-### 3. Causal Downsampling Not Supported (LIMITATION)
+### 3. Causal Downsampling Supported (via Runtime Patch)
 
-The Nemotron model uses `causal_downsampling: true` for streaming. **parakeet-mlx doesn't support this**.
+The Nemotron model uses `causal_downsampling: true` for streaming. **Supported via runtime patch**.
 
-**Source**: [`parakeet_mlx/conformer.py` lines 355-362](https://github.com/senstella/parakeet-mlx/blob/de9ead8/parakeet_mlx/conformer.py#L355-L362) (commit de9ead8, version 0.5.0):
+We apply a monkey-patch to `parakeet-mlx` at runtime to support causal downsampling, ensuring full compatibility with the original model's streaming behavior.
 
-```python
-if args.subsampling_factor > 1:
-    if args.subsampling == "dw_striding" and args.causal_downsampling is False:
-        self.pre_encode = DwStridingSubsampling(args)
-    else:
-        self.pre_encode = nn.Identity()
-        raise NotImplementedError(
-            "Other subsampling haven't been implemented yet!"
-        )
-```
+**Solution**: We use `scripts/parakeet_patch.py` to add support for causal downsampling in `DwStridingSubsampling`. This ensures the weights are used correctly and streaming artifacts are minimized.
 
-**Workaround**: We set `causal_downsampling: false`. The weights are compatible (same shapes), but streaming inference may have boundary artifacts.
+**Source**: [`scripts/parakeet_patch.py`](scripts/parakeet_patch.py) which overrides `parakeet_mlx.conformer.DwStridingSubsampling`.
 
 ---
 
@@ -150,6 +141,22 @@ mlx_convert/
 
 ### Stage 1: Extraction & Conversion (Any Platform)
 
+#### uv (Recommended)
+
+[`uv`](https://github.com/astral-sh/uv) is an extremely fast Python package manager.
+
+```bash
+cd /path/to/mlx_convert
+
+# Run conversion scripts (automatically creates environment and installs dependencies)
+uv run scripts/01_download_model.py
+uv run scripts/02_extract_weights.py
+uv run scripts/03_analyze_architecture.py
+uv run scripts/04_convert_to_mlx.py
+```
+
+#### pip (Legacy)
+
 ```bash
 cd /path/to/mlx_convert
 
@@ -190,6 +197,20 @@ tar -czf mlx_model.tar.gz output/mlx/
 
 On your Apple Silicon Mac:
 
+#### uv (Recommended)
+
+```bash
+cd /path/to/mlx_convert
+
+# Install the 'mlx' optional dependency group
+uv sync --extra mlx
+
+# Run inference test
+uv run scripts/05_test_inference.py
+```
+
+#### pip (Legacy)
+
 ```bash
 cd /path/to/mlx_convert
 
@@ -219,7 +240,7 @@ Step 05 performs these critical validations:
 
 If Step 05 fails, the conversion is **not valid** even if Steps 01-04 succeeded.
 
-**Note**: Due to the `causal_downsampling` limitation, streaming tests may show boundary artifacts.
+**Note**: Causal downsampling is supported via the `parakeet_patch.py` module.
 
 ---
 
@@ -242,7 +263,7 @@ Example: If a weight tensor has an unexpected shape, the script crashes with det
 
 | Package | Version | Purpose |
 |---------|---------|---------|
-| torch | 2.10.0 | Load .nemo/.ckpt files, tensor operations |
+| torch | >=2.1.0 | Load .nemo/.ckpt files, tensor operations |
 | safetensors | 0.7.0 | Save weights in MLX-compatible format |
 | PyYAML | ≥6.0.1 | Parse NeMo config files |
 | rich | ≥13.0.0 | Formatted console output |
@@ -253,7 +274,7 @@ Example: If a weight tensor has an unexpected shape, the script crashes with det
 |---------|---------|---------|
 | mlx | 0.30.3 | Apple's ML framework for Apple Silicon |
 | mlx-audio | 0.2.10 | Audio processing on MLX |
-| parakeet-mlx | 0.5.0 | NVIDIA Parakeet model implementations for MLX |
+| parakeet-mlx | 0.4.1 | NVIDIA Parakeet model implementations for MLX |
 
 ---
 

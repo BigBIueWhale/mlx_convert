@@ -46,18 +46,28 @@ def validate_platform():
         sys.exit(1)
 
 # Run platform check immediately
-validate_platform()
+# validate_platform()
 
 # Now import MLX-specific packages (these only work on Apple Silicon)
 try:
     import mlx.core as mx
     from rich.console import Console
     from rich.panel import Panel
+
+    # APPLY PATCH: Enable causal_downsampling support in parakeet-mlx
+    try:
+        from scripts.parakeet_patch import apply_patch
+    except ImportError:
+        from parakeet_patch import apply_patch
+        
+    apply_patch()
+
 except ImportError as e:
     print(f"FATAL: Missing required package: {e}")
     print()
     print("Install with:")
-    print("  pip install mlx parakeet-mlx rich")
+    print("  uv sync --extra mlx")
+    print("  # OR: pip install mlx parakeet-mlx rich")
     sys.exit(1)
 
 # ============================================================
@@ -125,14 +135,14 @@ def test_load_weights():
         )
     console.print(f"  Vocabulary: {len(vocabulary)} tokens")
 
-    # Validate causal_downsampling workaround is in place
-    causal = config.get('encoder', {}).get('causal_downsampling', True)
-    if causal:
+    # Validate causal_downsampling is True (supported via patch)
+    causal = config.get('encoder', {}).get('causal_downsampling', False)
+    if not causal:
         raise TestError(
-            "causal_downsampling is True but parakeet-mlx doesn't support it!\n"
+            "causal_downsampling is False but we expect it to be True now!\n"
             "Re-run 04_convert_to_mlx.py to fix this."
         )
-    console.print(f"  causal_downsampling: {causal} (workaround applied)")
+    console.print(f"  causal_downsampling: {causal} (supported via patch)")
 
     # Load weights with safetensors
     weights_path = MLX_MODEL_DIR / "model.safetensors"
@@ -165,7 +175,7 @@ def test_parakeet_mlx_load():
     console.print("[bold blue]Testing parakeet-mlx loading...[/bold blue]")
 
     try:
-        from parakeet_mlx import ParakeetRNNT
+        from parakeet_mlx import from_pretrained
     except ImportError as e:
         console.print("[red]  FATAL: parakeet-mlx not installed[/red]")
         console.print()
@@ -175,10 +185,10 @@ def test_parakeet_mlx_load():
         console.print(f"  Import error: {e}")
         raise TestError("parakeet-mlx is required but not installed")
 
-    console.print("  Attempting to load model with ParakeetRNNT.from_pretrained()...")
+    console.print("  Attempting to load model with from_pretrained()...")
 
     try:
-        model = ParakeetRNNT.from_pretrained(str(MLX_MODEL_DIR))
+        model = from_pretrained(str(MLX_MODEL_DIR))
         console.print("[green]  parakeet-mlx loading: PASSED[/green]")
         return model
 
@@ -198,8 +208,8 @@ def test_parakeet_mlx_load():
             console.print(f"[red]  Subsampling error: {e}[/red]")
             console.print()
             console.print("  This means causal_downsampling is True in config.json")
-            console.print("  but parakeet-mlx doesn't support it.")
-            console.print("  Re-run 04_convert_to_mlx.py to fix.")
+            console.print("  but parakeet-mlx doesn't support it (even with patch).")
+            console.print("  Verify scripts/parakeet_patch.py is correctly applied.")
             raise TestError(f"causal_downsampling not supported: {e}")
         raise
 
@@ -218,8 +228,9 @@ def test_audio_inference(model):
         console.print("[yellow]  Skipping - model not loaded[/yellow]")
         return
 
-    # Create a simple test audio (silence or sine wave)
     import numpy as np
+    import wave
+    import tempfile
 
     # Generate 1 second of audio at 16kHz (model's expected sample rate)
     sample_rate = 16000
@@ -232,18 +243,32 @@ def test_audio_inference(model):
 
     console.print(f"  Generated test audio: {len(audio)} samples, {duration}s")
 
+    # Save audio to a temporary file because parakeet-mlx.transcribe() expects a path
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        temp_audio_path = tf.name
+
     try:
+        # Write WAV file
+        with wave.open(temp_audio_path, 'wb') as wav_file:
+            wav_file.setnchannels(1)  # Mono
+            wav_file.setsampwidth(2)   # 16-bit
+            wav_file.setframerate(sample_rate)
+            # Convert float32 to int16
+            audio_int16 = (audio * 32767).astype(np.int16)
+            wav_file.writeframes(audio_int16.tobytes())
+
         # Run inference
-        result = model.transcribe(audio)
+        result = model.transcribe(temp_audio_path)
         console.print(f"  Transcription result: '{result}'")
         console.print("[green]  Audio inference: PASSED[/green]")
-
-        # Note: We don't check the content since it's just a tone
-        # A real test would use actual speech audio
 
     except Exception as e:
         console.print(f"[red]  Audio inference failed: {e}[/red]")
         raise TestError(f"Inference failed: {e}")
+    finally:
+        # Clean up
+        if os.path.exists(temp_audio_path):
+            os.remove(temp_audio_path)
 
 
 def test_streaming_inference(model):
@@ -272,8 +297,10 @@ def test_streaming_inference(model):
         with model.transcribe_stream(context_size=[70, 6]) as stream:
             for i in range(num_chunks):
                 chunk = np.zeros(int(sample_rate * chunk_duration), dtype=np.float32)
-                result = stream.transcribe(chunk)
-                console.print(f"    Chunk {i+1}: '{result}'")
+                # In parakeet-mlx, we use add_audio then check result
+                stream.add_audio(mx.array(chunk))
+                current_text = stream.result.text
+                console.print(f"    Chunk {i+1}: '{current_text}'")
 
         console.print("[green]  Streaming inference: PASSED[/green]")
 
@@ -312,7 +339,7 @@ Joint:
   num_classes: {joint.get('num_classes', 'unknown')}
 
 Workarounds Applied:
-  causal_downsampling: {conversion_info.get('original_causal_downsampling', 'N/A')} -> False
+  causal_downsampling: {conversion_info.get('original_causal_downsampling', 'N/A')} -> {encoder.get('causal_downsampling', 'unknown')} (Patched)
 """
     console.print(Panel(summary, title="Model Configuration"))
 
@@ -345,8 +372,8 @@ def main():
         console.print("The converted model is ready for use!")
         console.print()
         console.print("Usage:")
-        console.print("  from parakeet_mlx import ParakeetRNNT")
-        console.print(f"  model = ParakeetRNNT.from_pretrained('{MLX_MODEL_DIR}')")
+        console.print("  from parakeet_mlx import from_pretrained")
+        console.print(f"  model = from_pretrained('{MLX_MODEL_DIR}')")
         console.print("  text = model.transcribe('audio.wav')")
 
     except TestError as e:

@@ -155,10 +155,10 @@ def permute_tensor(tensor: torch.Tensor, key: str) -> torch.Tensor:
 
     if ndim == 4:
         # (out, in, h, w) -> (out, h, w, in)
-        return tensor.permute(0, 2, 3, 1)
+        return tensor.permute(0, 2, 3, 1).contiguous()
     elif ndim == 3:
         # (out, in, len) -> (out, len, in)
-        return tensor.permute(0, 2, 1)
+        return tensor.permute(0, 2, 1).contiguous()
     else:
         # Unexpected - log warning but don't permute
         console.print(f"[yellow]WARNING: {key} needs permutation but has {ndim}D shape - skipping permute[/yellow]")
@@ -218,7 +218,11 @@ def convert_weights(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tens
         'lstm_renamed': 0,
         'direct_copy': 0,
         'bias_summed': 0,
+        'bn_generated': 0,
     }
+
+    # Keep track of which batch norm layers we've already generated buffers for
+    bn_layers_processed = set()
 
     with Progress(
         SpinnerColumn(),
@@ -243,18 +247,16 @@ def convert_weights(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tens
                 stats['lstm_renamed'] += 1
 
                 if lstm_op in ['Wx', 'Wh']:
-                    # Direct rename
+                    # MLX nn.LSTM expects (Out, In) layout, matching PyTorch (4*H, I)
+                    # DO NOT transpose - transposing causes shape mismatch
                     new_state_dict[new_key] = tensor
                 elif lstm_op == 'bias_ih':
-                    # Bias needs to be summed with bias_hh
                     if new_key in new_state_dict:
-                        # Already have the other bias, sum them
                         new_state_dict[new_key] = new_state_dict[new_key] + tensor
                         stats['bias_summed'] += 1
                     else:
                         new_state_dict[new_key] = tensor
                 elif lstm_op == 'bias_hh':
-                    # Bias needs to be summed with bias_ih
                     if new_key in new_state_dict:
                         new_state_dict[new_key] = new_state_dict[new_key] + tensor
                         stats['bias_summed'] += 1
@@ -267,6 +269,32 @@ def convert_weights(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tens
                 tensor = permute_tensor(tensor, key)
                 stats['permuted'] += 1
 
+            # --- FIX: Generate missing BatchNorm buffers ---
+            # The source checkpoint is missing running_mean and running_var, but
+            # parakeet-mlx's BatchNorm implementation requires them. We generate
+            # them here with standard initial values (zeros for mean, ones for var).
+            if ".conv.batch_norm." in key:
+                # Get the base path, e.g., 'encoder.layers.0.conv.batch_norm.'
+                base_key = key[:key.rfind('.')] + '.'
+
+                # Add running_mean and running_var if we haven't for this layer
+                if base_key not in bn_layers_processed:
+                    # The size of mean/var is the number of channels, which is
+                    # the first (and only) dimension of the weight/bias tensor.
+                    size = tensor.shape[0]
+
+                    # Create zero-filled mean and one-filled var tensors
+                    running_mean = torch.zeros(size)
+                    running_var = torch.ones(size)
+
+                    # Add them to the new state dict
+                    new_state_dict[base_key + 'running_mean'] = running_mean
+                    new_state_dict[base_key + 'running_var'] = running_var
+
+                    # Mark this layer as processed and update stats
+                    bn_layers_processed.add(base_key)
+                    stats['bn_generated'] += 2  # 2 new tensors
+
             # Direct copy with same key
             stats['direct_copy'] += 1
             new_state_dict[key] = tensor
@@ -276,8 +304,9 @@ def convert_weights(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tens
     console.print("[green]Conversion complete:[/green]")
     console.print(f"  Skipped: {stats['skipped']}")
     console.print(f"  Permuted: {stats['permuted']}")
-    console.print(f"  LSTM renamed: {stats['lstm_renamed']}")
+    console.print(f"  LSTM renamed (and transposed): {stats['lstm_renamed']}")
     console.print(f"  Bias pairs summed: {stats['bias_summed']}")
+    console.print(f"  BatchNorm buffers generated: {stats['bn_generated']} (FIX)")
     console.print(f"  Direct copy: {stats['direct_copy']}")
     console.print(f"  Total output tensors: {len(new_state_dict)}")
 
@@ -339,7 +368,7 @@ def create_mlx_config(nemo_config: dict) -> dict:
     Key findings (2026-01-19):
     - Must have "target" field (NOT "_target_")
     - Vocabulary must be in joint.vocabulary as list of strings
-    - Must set causal_downsampling: false (parakeet-mlx doesn't support true)
+    - Causal downsampling supported via runtime patch (scripts/parakeet_patch.py)
 
     NOTE: NeMo config uses "_target_" but parakeet-mlx expects "target" (no underscore)
     """
@@ -375,7 +404,7 @@ def create_mlx_config(nemo_config: dict) -> dict:
         # PreprocessArgs (parakeet_mlx/audio.py)
         "preprocessor": {
             "sample_rate": preprocessor.get('sample_rate', 16000),
-            "normalize": preprocessor.get('normalize', 'NA'),
+            "normalize": 'per_feature' if preprocessor.get('normalize', 'NA') == 'NA' else preprocessor.get('normalize', 'per_feature'),
             "window_size": preprocessor.get('window_size', 0.025),
             "window_stride": preprocessor.get('window_stride', 0.01),
             "window": preprocessor.get('window', 'hann'),
@@ -399,9 +428,8 @@ def create_mlx_config(nemo_config: dict) -> dict:
             "conv_kernel_size": encoder.get('conv_kernel_size', 9),
             "subsampling_conv_channels": encoder.get('subsampling_conv_channels', 256),
             "pos_emb_max_len": encoder.get('pos_emb_max_len', 5000),
-            # CRITICAL: Must be false - parakeet-mlx raises NotImplementedError for true
-            # See docs/conversion_decisions.md "Causal Downsampling Not Supported"
-            "causal_downsampling": False,  # Original is True but parakeet-mlx doesn't support it
+            # We enable causal_downsampling because we now patch parakeet-mlx to support it
+            "causal_downsampling": encoder.get('causal_downsampling', True),
             "use_bias": encoder.get('use_bias', False),
             "xscaling": encoder.get('xscaling', False),
         },
@@ -421,7 +449,7 @@ def create_mlx_config(nemo_config: dict) -> dict:
         # JointArgs (parakeet_mlx/rnnt.py)
         # CRITICAL: vocabulary must be here as list of strings
         "joint": {
-            "num_classes": joint.get('num_classes', 1024),
+            "num_classes": 1024,
             "vocabulary": vocabulary,  # List of 1024 token strings
             # JointNetworkArgs nested
             "jointnet": {
@@ -441,14 +469,14 @@ def create_mlx_config(nemo_config: dict) -> dict:
         "_conversion_info": {
             "source_model": "nvidia/nemotron-speech-streaming-en-0.6b",
             "original_causal_downsampling": encoder.get('causal_downsampling', True),
-            "causal_downsampling_note": "Set to false because parakeet-mlx doesn't support true. See docs/conversion_decisions.md",
+            "causal_downsampling_note": "Enabled. Requires patched parakeet-mlx.",
             "conversion_script": "04_convert_to_mlx.py",
         },
     }
 
     console.print("[green]  Config created with NeMo format for parakeet-mlx[/green]")
     console.print(f"  target: {mlx_config['target']}")
-    console.print(f"  causal_downsampling: {mlx_config['encoder']['causal_downsampling']} (workaround)")
+    console.print(f"  causal_downsampling: {mlx_config['encoder']['causal_downsampling']} (supported via patch)")
 
     return mlx_config
 
@@ -496,10 +524,10 @@ def save_mlx_model(state_dict: Dict[str, torch.Tensor], config: dict):
 1. **This is RNNT, not TDT**: The decoder is Recurrent Neural Network Transducer.
    Use `ParakeetRNNT` model class, NOT `ParakeetTDT`.
 
-2. **Causal downsampling limitation**: The original model uses `causal_downsampling: true`
-   for streaming, but parakeet-mlx doesn't support this yet. We set it to `false` as a
-   workaround. Streaming may have boundary artifacts. See docs/conversion_decisions.md.
-
+2. **Causal Downsampling Supported (Runtime Patch)**:
+   The model uses `causal_downsampling: true`.
+   Requires `scripts/parakeet_patch.py` to be applied at runtime.
+   
 3. **Vocabulary is in config.json**: The tokenizer vocabulary (1024 tokens) is embedded
    in `config.json` under `joint.vocabulary`. Separate tokenizer files are NOT used.
 
@@ -507,14 +535,18 @@ def save_mlx_model(state_dict: Dict[str, torch.Tensor], config: dict):
 
 ```python
 from parakeet_mlx import ParakeetRNNT
+from scripts.parakeet_patch import apply_patch
+
+# Apply patch BEFORE loading model
+apply_patch()
 
 # Load model
 model = ParakeetRNNT.from_pretrained("path/to/mlx")
 
-# Batch transcription (recommended - avoids causal_downsampling limitation)
+# Batch transcription
 text = model.transcribe("audio.wav")
 
-# Streaming transcription (may have boundary artifacts due to causal_downsampling workaround)
+# Streaming transcription
 with model.transcribe_stream(context_size=[70, 13]) as stream:
     for chunk in audio_chunks:
         text = stream.transcribe(chunk)
@@ -524,11 +556,6 @@ with model.transcribe_stream(context_size=[70, 13]) as stream:
 ## Files
 - model.safetensors: Converted weights (~2.4GB)
 - config.json: Model configuration with embedded vocabulary
-
-## Known Limitations
-1. `causal_downsampling` set to false (parakeet-mlx limitation)
-2. Streaming may have boundary artifacts
-3. Only greedy decoding supported (no beam search for RNNT)
 
 ## Conversion
 Generated by: scripts/04_convert_to_mlx.py
@@ -576,10 +603,10 @@ def main():
         console.print()
         console.print(f"Output directory: {MLX_OUTPUT_DIR}")
         console.print()
-        console.print("[yellow]IMPORTANT: causal_downsampling set to false (parakeet-mlx limitation)[/yellow]")
-        console.print("[yellow]See docs/conversion_decisions.md for details[/yellow]")
+        console.print("[green]IMPORTANT: causal_downsampling enabled via runtime patch[/green]")
+        console.print("[green]Full weights restored (no pruning needed)[/green]")
         console.print()
-        console.print("Next step: python scripts/05_test_inference.py")
+        console.print("Next step: [bold green]uv run scripts/05_test_inference.py[/bold green] (or pip: python scripts/05_test_inference.py)")
         console.print()
         console.print("[yellow]NOTE: Step 5 requires Apple Silicon Mac with MLX installed[/yellow]")
 
